@@ -144,6 +144,7 @@ func runOne(setup App, cfg config.WebConf, groupName ...string) error {
 					Handler:           app,
 					ErrorLog:          log.New(io.Discard, "", 0), // 禁用底层服务器错误日志 (TLS 握手/连接重置等)
 					ReadHeaderTimeout: 5 * time.Second,            // 防止 Slowloris 攻击
+					IdleTimeout:       120 * time.Second,          // 回收请求之间的空闲连接, 不限制在途请求
 				}
 				if err := server.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile); err != nil {
 					log.Fatalln("Failed to start HTTPS Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
@@ -164,6 +165,7 @@ func runOne(setup App, cfg config.WebConf, groupName ...string) error {
 				Handler:           app,
 				ErrorLog:          log.New(io.Discard, "", 0), // 禁用底层服务器错误日志 (TLS 握手/连接重置等)
 				ReadHeaderTimeout: 5 * time.Second,            // 防止 Slowloris 攻击
+				IdleTimeout:       120 * time.Second,          // 回收请求之间的空闲连接, 不限制在途请求
 			}
 			if err := server.ListenAndServe(); err != nil {
 				log.Fatalln("Failed to start HTTP Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")

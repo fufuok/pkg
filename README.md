@@ -37,6 +37,12 @@
     └── ffapp.log
 ```
 
+## Web 空闲连接
+
+Gin/Fiber 的 `engine.Run` 和 `RunGroups` 为 HTTP/HTTPS 设置 `IdleTimeout: 120 * time.Second`. 相比原来的无限空闲等待, 已完成请求的 keep-alive 连接连续空闲 120 秒后会被回收; 客户端下次访问需要重新建连, HTTPS 可能重新握手. Gin 默认 HTTPS 的 HTTP/2 同样继承此空闲期限.
+
+该期限不限制正在处理的请求、上传、下载或 SSE, 也不管理 WebSocket/hijack 接管后的连接. 它不替代读头、TLS 握手或业务处理超时. 前置代理到本服务的连接池空闲期限建议短于 120 秒并留余量, 减少复用临界关闭连接的竞态. 120 秒是 pkg 在资源回收与连接复用之间的默认取舍, 并非 HTTP 标准规定值.
+
 ## 示例
 
 见: [应用规范范本](examples/pkgapp/README.md) 和 [多服务示例](examples/multiserver/main.go).

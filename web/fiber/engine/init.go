@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/compress"
@@ -85,6 +86,7 @@ func RunGroups(groups ...ServerGroup) {
 func newApp(setup App, cfg config.WebConf) *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:            cfg.Name,
+		IdleTimeout:        120 * time.Second, // 回收请求之间的空闲连接, 不限制在途请求
 		BodyLimit:          cfg.BodyLimit,
 		DisableKeepalive:   cfg.DisableKeepalive,
 		ReduceMemoryUsage:  !cfg.DisableReduceMemoryUsage,
