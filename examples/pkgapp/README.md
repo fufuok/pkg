@@ -57,6 +57,7 @@ examples/pkgapp
     ├── main.go            项目身份和模块注册
     ├── conf               config.go、env.go、default.go、init.go
     ├── service            包级状态、定时任务、加密和签名
+    ├── udp                init.go、server.go, 自行监听端口与队列排空
     └── web
         ├── init.go        Gin 引擎生命周期
         └── router
@@ -71,6 +72,8 @@ examples/pkgapp
 - `main.go` 只设置 `AppName`、`BinName`、`DebName`, 再注册模块. 不写业务逻辑.
 - 每个模块用 `init.go` 定义 `M`, 并实现 `Start`、`Runtime`、`Stop`.
 - 包级 `const` 紧跟 import, 包级 `var` 紧随其后, 同类集中声明.
+- `Stop` 排空本模块已接收的数据, 自带超时, 全部模块合计小于 25 秒. 出错时返回错误, 不调用 `log.Fatal`.
+- 自行监听的端口使用 `graceful.Listen` 或 `graceful.ListenPacketGroup`, 不直接调用 `net.Listen`; Web 引擎已内置.
 - 只有跨文件共享且需要随生命周期启停的状态才进入 `global.go`.
 - 应用配置使用 `atomic.Pointer[AppMainConf]`, 通过 `conf.App()` 读取; pkg 提供的通用程序配置通过 `conf.Main()` 读取. 返回对象只读, 不得直接修改.
 - 路由文件只注册路径和处理请求, 不保存跨请求可变状态.
@@ -115,11 +118,12 @@ graph TD
     F --> G[发布公共配置]
     G --> H[校验并发布应用配置]
     H --> I[订阅配置并注册心跳]
-    I --> J[启动Web]
+    I --> L[启动UDP接收]
+    L --> J[启动Web]
     J --> K[监控二进制和配置变化]
 ```
 
-注册顺序是依赖顺序: `conf` 在 `ConfigStage`, `service` 然后 `web` 在 `MainStage`. pkg 会自动把 `config.M`、`common.M` 放在配置阶段最前, 把 `crontab.M` 放在主阶段最前, 应用不要重复注册.
+注册顺序是依赖顺序: `conf` 在 `ConfigStage`, `service`, `udp`, `web` 依次在 `MainStage`. 停止时顺序相反, 因此入口模块放在它们依赖的业务模块之后. pkg 会自动把 `config.M`、`common.M` 放在配置阶段最前, 把 `crontab.M` 放在主阶段最前, 应用不要重复注册.
 
 ## 配置机制
 
@@ -199,7 +203,8 @@ graph LR
 默认本地配置的入口是 `http://127.0.0.1:18081`:
 
 - `/ping`: pkg Gin 系统路由.
-- `/v1/status`: 当前消息、心跳次数、观察到的配置通知次数、主配置路径和 `note_configured`.
+- `/v1/status`: 当前消息、心跳次数、观察到的配置通知次数、主配置路径、`note_configured` 和本进程的 UDP 接收统计 `udp`.
+- UDP `127.0.0.1:18081`: 只计数, 用于演示端口保持和队列排空.
 - `POST /v1/echo`: 接收 `message` 和 `sign`, 用 `VerifySignTTL` 校验后以 `SealString` 加密, 返回 `secret` 和新的时间签名 `sign`.
 - `POST /v1/open`: 接收 `secret` 和 `sign`, 校验后用 `OpenString` 还原 `message`.
 - `/sys/check`: Gin 解析后的客户端 IP.
@@ -219,10 +224,53 @@ graph LR
 ## 不可热更边界
 
 - `pkgapp.default.env`、命令行 `-c` 和主配置文件选择需要重启.
-- `web_conf.server_addr`、TLS 地址和路由注册需要重启.
+- `web_conf.server_addr`、`app_conf.udp_addr`、TLS 地址和路由注册需要重启.
+- `PKG_BINARY_CHANGE_ACTION` 在启动时读取一次, 修改后需要重启.
 - `Start` 和 `Stop` 每个进程各执行一次, `Runtime` 可多次执行. Web 启动失败由 `engine.Run` 退出程序.
-- `engine.Run` 不暴露关闭接口, 本范本 Web `Stop` 为空操作, 随进程退出释放监听. 待 pkg 提供关闭能力后再同步范本.
 - 公共配置由 pkg 先发布, 应用配置校验成功后再替换业务快照, 校验失败保留旧业务快照. pkg 记录 `Runtime` 错误后仍会继续后续模块, 不回滚已发布的公共配置; `conf.Main()` 和 `conf.App()` 不保证同时切换.
+
+## 重启与优雅停机
+
+主程序文件变化后, pkg 自动重启进程. 范本演示如何在此过程中不丢失已接收的数据. 本节需要包含 `graceful` 包的 pkg 版本, 原理和边界见 [graceful 技术实现](../../graceful/README.md).
+
+```mermaid
+graph TD
+    A[检测到主程序变化] --> B[web停止接入并等在途请求]
+    B --> C[udp停止读取并排空队列]
+    C --> D[service停止任务]
+    D --> E[conf释放配置]
+    E --> F[进程退出]
+    F --> G[守护进程启动新进程]
+    G --> H[取回原监听继续接收]
+```
+
+| 位置 | 做法 |
+| --- | --- |
+| `env/pkgapp.env` | `PKG_BINARY_CHANGE_ACTION=graceful`, 重启期间端口由守护进程保持打开 |
+| `src/main.go` | 依赖方后注册, 停止时先停入口, 再停业务 |
+| `src/web/init.go` | `Stop` 调用 `engine.Shutdown`, 最多等 10 秒 |
+| `src/udp/server.go` | 用 `graceful.ListenPacketGroup` 监听; 停止时依次停止读取, 等读协程退出, 关闭队列, 最多等 5 秒处理完 |
+
+迁移旧项目时逐项检查:
+
+- 每个内存队列是否在 `Stop` 中排空. 只取消 context 会丢弃队列中的数据.
+- 监听关闭后 `Serve` 返回的错误是否会走到 `log.Fatal`. 停机时必须忽略, 否则排空中途进程退出.
+- 全部 `Stop` 的上限合计是否小于 25 秒, 以及 systemd 的 `TimeoutStopSec` 是否大于它.
+- UDP 端口的接收缓冲能否容纳停顿期的流量, 估算方法见技术实现文档.
+
+端口保持要求 Linux 并以 `-d` 启动. 其他方式照常运行, 启动日志提示 `Listener holding unavailable`, 重启时有端口空窗. systemd 单元示例:
+
+```ini
+[Service]
+Type=forking
+WorkingDirectory=/opt/pkgapp
+ExecStart=/opt/pkgapp/bin/pkgapp -d
+Restart=always
+TimeoutStopSec=35
+LimitNOFILE=1048576
+```
+
+在 Linux 上验证: 从项目根以 `./bin/pkgapp -d` 启动, 持续发送请求, 期间用新构建的文件原子替换 `bin/pkgapp`. watcher 在 30 秒内触发重启, 期间请求应无失败. `log/pkgapp.log` 中 `UDP server stopped` 的 `received` 等于 `processed`, 新进程的 `Listener holding enabled` 列出取回的两个监听.
 
 ## 运行与复制
 

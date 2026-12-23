@@ -12,6 +12,7 @@ import (
 
 	"github.com/fufuok/pkgapp/conf"
 	"github.com/fufuok/pkgapp/service"
+	"github.com/fufuok/pkgapp/udp"
 )
 
 type echoRequest struct {
@@ -32,6 +33,7 @@ func statusHandler(c *gin.Context) {
 		"note_configured": cfg.AppConf.Note != "",
 		"ticks":           service.Ticks(),
 		"generation":      service.Generation(),
+		"udp":             udp.GetStats(),
 		"config":          config.ConfigFile,
 	})
 }

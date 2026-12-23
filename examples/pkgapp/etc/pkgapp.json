@@ -37,6 +37,8 @@
   "app_conf": {
     "__app_conf": "业务配置. 只放本项目字段, 不复制 pkg 已管理的公共配置.",
     "message": "hello from pkgapp",
+    "__udp_addr": "UDP 接收地址, 空值不监听. 修改后需要重启. 示例只计数, 见 /v1/status 的 udp.",
+    "udp_addr": "127.0.0.1:18080",
     "__heartbeat_spec": "6 段 cron 表达式. 空值使用代码默认值, 热更时按任务名替换.",
     "heartbeat_spec": "*/2 * * * * *"
   }

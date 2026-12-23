@@ -42,6 +42,9 @@ type AppConf struct {
 	// PayloadKey 是对外 AES-GCM 的独立随机密钥. 仅从内部配置密文加载, 不输出到 JSON.
 	PayloadKey []byte `json:"-"`
 
+	// UDPAddr 是 UDP 接收地址, 空值不监听. 修改后需要重启.
+	UDPAddr string `json:"udp_addr"`
+
 	// HeartbeatSpec 支持 pkg 的可选秒表达式. 本例使用 6 段, 空值使用 DefaultHeartbeatSpec.
 	HeartbeatSpec string `json:"heartbeat_spec"`
 }

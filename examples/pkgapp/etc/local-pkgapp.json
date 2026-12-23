@@ -31,6 +31,7 @@
   },
   "app_conf": {
     "message": "hello from local pkgapp",
+    "udp_addr": "127.0.0.1:18081",
     "heartbeat_spec": "*/2 * * * * *"
   }
 }

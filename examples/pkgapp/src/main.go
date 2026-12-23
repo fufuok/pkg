@@ -7,6 +7,7 @@ import (
 
 	"github.com/fufuok/pkgapp/conf"
 	"github.com/fufuok/pkgapp/service"
+	"github.com/fufuok/pkgapp/udp"
 	"github.com/fufuok/pkgapp/web"
 )
 
@@ -19,7 +20,8 @@ func init() {
 
 	// 不重复注册 pkg 自动加入的 config.M、common.M、crontab.M.
 	master.Register(master.ConfigStage, &conf.M{})
-	master.Register(master.MainStage, &service.M{}, &web.M{})
+	// 停止顺序与注册相反: 先停入口 (web, udp), 再停它们依赖的业务模块.
+	master.Register(master.MainStage, &service.M{}, &udp.M{}, &web.M{})
 }
 
 // main 把参数、daemon、信号和退出交给 pkg/master.
