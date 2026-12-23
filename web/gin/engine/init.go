@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,16 +15,21 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/fufuok/pkg/config"
+	"github.com/fufuok/pkg/graceful"
 	"github.com/fufuok/pkg/logger"
 	"github.com/fufuok/pkg/web/gin/middleware"
+	"github.com/fufuok/pkg/web/internal/listener"
 )
-
-type App func(app *gin.Engine) *gin.Engine
 
 var (
 	appsMu sync.RWMutex
 	apps   []registeredApp
+
+	// servers 登记本包已启动的服务器, 供 Shutdown 关闭.
+	servers listener.Registry
 )
+
+type App func(app *gin.Engine) *gin.Engine
 
 type registeredApp struct {
 	app       *gin.Engine
@@ -118,6 +126,7 @@ func newEngine(setup App, cfg config.WebConf) (*gin.Engine, error) {
 }
 
 // runOne 构建服务并等待全部监听; 构建错误返回给入口, 监听错误直接退出整个进程.
+// 全部服务器经 Shutdown 停止后返回 nil.
 func runOne(setup App, cfg config.WebConf, groupName ...string) error {
 	app, err := newEngine(setup, cfg)
 	if err != nil {
@@ -132,48 +141,70 @@ func runOne(setup App, cfg config.WebConf, groupName ...string) error {
 	var wg sync.WaitGroup
 	if cfg.ServerHttpsAddr != "" {
 		for rawAddr := range strings.SplitSeq(cfg.ServerHttpsAddr, ",") {
-			// trim 并跳过空地址, 避免 http.Server{Addr: ""} 误绑 :443/:80 及前后空格导致监听失败
+			// trim 并跳过空地址, 避免误绑 :443 及前后空格导致监听失败
 			addr := strings.TrimSpace(rawAddr)
 			if addr == "" {
 				continue
 			}
-			wg.Go(func() {
-				logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg("HTTPS server started")
-				server := &http.Server{
-					Addr:              addr,
-					Handler:           app,
-					ErrorLog:          log.New(io.Discard, "", 0), // 禁用底层服务器错误日志 (TLS 握手/连接重置等)
-					ReadHeaderTimeout: 5 * time.Second,            // 防止 Slowloris 攻击
-					IdleTimeout:       120 * time.Second,          // 回收请求之间的空闲连接, 不限制在途请求
-				}
-				if err := server.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile); err != nil {
-					log.Fatalln("Failed to start HTTPS Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
-				}
-			})
+			wg.Go(func() { serveOne(app, cfg, addr, true) })
 		}
 	}
 	for rawAddr := range strings.SplitSeq(cfg.ServerAddr, ",") {
-		// trim 并跳过空地址, 避免 http.Server{Addr: ""} 误绑 :80 及前后空格导致监听失败
+		// trim 并跳过空地址, 避免误绑 :80 及前后空格导致监听失败
 		addr := strings.TrimSpace(rawAddr)
 		if addr == "" {
 			continue
 		}
-		wg.Go(func() {
-			logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg("HTTP server started")
-			server := &http.Server{
-				Addr:              addr,
-				Handler:           app,
-				ErrorLog:          log.New(io.Discard, "", 0), // 禁用底层服务器错误日志 (TLS 握手/连接重置等)
-				ReadHeaderTimeout: 5 * time.Second,            // 防止 Slowloris 攻击
-				IdleTimeout:       120 * time.Second,          // 回收请求之间的空闲连接, 不限制在途请求
-			}
-			if err := server.ListenAndServe(); err != nil {
-				log.Fatalln("Failed to start HTTP Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
-			}
-		})
+		wg.Go(func() { serveOne(app, cfg, addr, false) })
 	}
 	wg.Wait()
 	return nil
+}
+
+// serveOne 经 graceful.Listen 获取监听 (启用时跨重启保持端口打开) 并服务, 直到 Shutdown.
+// 监听或服务错误直接退出整个进程; 监听只由 Shutdown 关闭, 因此 net.ErrClosed 与 http.ErrServerClosed 都记录 Warn 后正常返回.
+func serveOne(app *gin.Engine, cfg config.WebConf, addr string, https bool) {
+	label := "HTTP"
+	if https {
+		label = "HTTPS"
+	}
+	logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg(label + " server started")
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           drainHandler(app),
+		ErrorLog:          log.New(io.Discard, "", 0), // 禁用底层服务器错误日志 (TLS 握手/连接重置等)
+		ReadHeaderTimeout: 5 * time.Second,            // 防止 Slowloris 攻击
+		IdleTimeout:       120 * time.Second,          // 回收请求之间的空闲连接, 不限制在途请求
+	}
+	ln, err := graceful.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalln("Failed to start "+label+" Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
+	}
+	if !servers.Track(server, ln, server.Shutdown) {
+		// Shutdown 已执行: 本包不再启动新服务.
+		_ = ln.Close()
+		logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg(label + " server stopped")
+		return
+	}
+	if https {
+		err = server.ServeTLS(ln, cfg.CertFile, cfg.KeyFile)
+	} else {
+		err = server.Serve(ln)
+	}
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+		logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg(label + " server stopped")
+		return
+	}
+	log.Fatalln("Failed to start "+label+" Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
+}
+
+// Shutdown 并发优雅关闭本包启动的全部 HTTP/HTTPS 服务器: 停止接入, 等待 100ms 让活跃客户端换用新连接, 再等在途请求完成; ctx 到期仍未完成时返回的错误包含 ctx.Err().
+// 每次调用最迟在自己的 ctx 到期后约 50ms 返回 (宽限期内关闭完成的以真实结果为准); 返回后底层关闭可能仍在后台收尾,
+// 未完成的在途请求不会被中断.
+// 之后 Run/RunGroups 正常返回, 进程不退出; 本包不再启动新服务 (进程级停机语义, 也覆盖与 Shutdown 并发启动的服务).
+// 由应用在 Pipeline.Stop 中按"入口先停"的顺序调用; 可重复及并发调用.
+func Shutdown(ctx context.Context) error {
+	return servers.Shutdown(ctx)
 }
 
 // SetTrustedProxies 使用当前全局 web_conf 更新所有已启动 gin.Engine 的代理信任配置.

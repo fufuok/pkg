@@ -13,9 +13,10 @@ const binaryChangeActionEnv = "PKG_BINARY_CHANGE_ACTION"
 type binaryChangeAction string
 
 const (
-	binaryChangeRestart binaryChangeAction = "restart"
-	binaryChangeIgnore  binaryChangeAction = "ignore"
-	binaryChangeSigterm binaryChangeAction = "sigterm"
+	binaryChangeRestart  binaryChangeAction = "restart"
+	binaryChangeIgnore   binaryChangeAction = "ignore"
+	binaryChangeSigterm  binaryChangeAction = "sigterm"
+	binaryChangeGraceful binaryChangeAction = "graceful"
 )
 
 var (
@@ -37,6 +38,8 @@ func parseBinaryChangeAction(raw string) (binaryChangeAction, bool) {
 		return binaryChangeIgnore, true
 	case string(binaryChangeSigterm):
 		return binaryChangeSigterm, true
+	case string(binaryChangeGraceful):
+		return binaryChangeGraceful, true
 	default:
 		return binaryChangeRestart, false
 	}
@@ -56,6 +59,7 @@ func loadBinaryChangeAction() {
 
 // handleBinaryChange 执行已固定的二进制变化策略.
 // 返回true表示本轮watcher不应继续执行配置和业务Runtime; ignore例外, 它只记录并继续当前轮次.
+// graceful 的重启过程与 restart 相同, 区别在启动时: 监听交由守护进程保管, 重启期间端口不关闭 (见 graceful.Setup).
 func handleBinaryChange(action binaryChangeAction) (needContinue bool) {
 	switch action {
 	case binaryChangeIgnore:

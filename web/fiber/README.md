@@ -79,3 +79,9 @@ WebLogger 位于 timeout 外侧时, 遇到已捕获的真实超时响应不主�
 新增 `SetLocal` 和 `StatusCode` 已用于等价场景. 其他新增能力可直接通过 `fiber.Ctx` 或 setup 收到的 `*fiber.App` 使用, pkg 不增加重复包装.
 
 上游依据: [v3.6.1 配置说明](https://github.com/gofiber/fiber/blob/v3.6.1/docs/api/fiber.md) 和 [代理路径策略](https://github.com/gofiber/fiber/blob/v3.6.1/docs/middleware/proxy.md).
+
+## 停机与端口保持
+
+监听经 `graceful.Listen` 获取, 网络沿用 Fiber 默认的 `tcp4`; 以 `-d` 运行且 `PKG_BINARY_CHANGE_ACTION=graceful` 时, 重启期间端口保持打开. HTTPS 用 `tls.NewListener` 包装共享 tlsConfig 的克隆后交给 `app.Listener` (它忽略 ListenConfig 的 TLS 字段), 握手记录清理行为不变.
+
+`engine.Shutdown(ctx)` 先关闭本包登记的监听, 等待 100ms 后对各 App 调用 `ShutdownWithContext` 等在途请求完成; ctx 到期仍未完成时返回 `ctx.Err()`, 并发或重复调用也按各自的 ctx 返回: 最迟在 ctx 到期后约 50ms 返回, 底层关闭可能仍在后台继续, 未完成的在途请求不会被中断. 等待期间空闲连接仍可发出请求. 停机期间的响应都带 `Connection: close` (包装处理器加 fasthttp `CloseOnShutdown`), 客户端不会在即将关闭的 keep-alive 连接上发出下一请求. 之后 `Run`/`RunGroups` 正常返回 (记录 `HTTP server stopped`), 进程不退出, 本包也不再启动新服务. 应用应在 Web 模块的 `Stop` 中调用它.

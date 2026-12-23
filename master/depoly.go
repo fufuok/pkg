@@ -42,6 +42,10 @@ type debInstaller struct {
 	run                      func(time.Duration, ...string) debCommandResult
 	eligible                 func(string, uint64) bool
 	ready                    func() error
+
+	// active 在 installRound 执行期间为 true (含随机等待、命令执行和补试等待), activeRound 为其轮次.
+	active      bool
+	activeRound uint64
 }
 
 // debAttempt 仅保留同轮唯一补试所需的信息, 新目标不会继承旧失败的修复授权.
@@ -136,6 +140,24 @@ func (u *debInstaller) stop() {
 	u.notifyLocked()
 }
 
+// busy 报告安装轮次是否进行中或即将开始, 供 watcher 延后二进制动作; round 用于每轮只记录一次日志.
+// 进行中: installRound 执行期间, 与 paused/stopped 无关 (它们只让等待提前返回, 已在执行的命令不可取消).
+// 即将开始: 已接受目标但 loop 尚未取走 (未暂停、未停止且 round != finished).
+func (u *debInstaller) busy() (round uint64, busy bool) {
+	if u == nil {
+		return 0, false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.active {
+		return u.activeRound, true
+	}
+	if u.started && !u.stopped && !u.paused && u.round != u.finished {
+		return u.round, true
+	}
+	return 0, false
+}
+
 // current 是每条命令前的授权边界, 主动观察其他既有入口已成功加载的新配置.
 func (u *debInstaller) current(round uint64) bool {
 	u.mu.Lock()
@@ -168,6 +190,10 @@ func (u *debInstaller) loop() {
 		u.mu.Lock()
 		target, round := u.target, u.round
 		stopped, idle := u.stopped, u.paused || u.round == u.finished
+		if !stopped && !idle {
+			// 与取走目标在同一临界区内置位, watcher 不会观察到"已取走但未标记"的空档.
+			u.active, u.activeRound = true, round
+		}
 		u.mu.Unlock()
 		if stopped {
 			return
@@ -179,6 +205,7 @@ func (u *debInstaller) loop() {
 		u.installRound(target, round)
 		u.mu.Lock()
 		u.finished = round
+		u.active = false
 		u.mu.Unlock()
 	}
 }

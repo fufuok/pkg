@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -11,15 +12,21 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/compress"
+	"github.com/valyala/fasthttp"
 
 	"github.com/fufuok/pkg/config"
+	"github.com/fufuok/pkg/graceful"
 	"github.com/fufuok/pkg/json"
 	"github.com/fufuok/pkg/logger"
 	"github.com/fufuok/pkg/logger/sampler"
 	"github.com/fufuok/pkg/web/fiber/middleware"
 	"github.com/fufuok/pkg/web/fiber/response"
 	"github.com/fufuok/pkg/web/fiber/tproxy"
+	"github.com/fufuok/pkg/web/internal/listener"
 )
+
+// servers 登记本包已启动的应用与监听, 供 Shutdown 关闭.
+var servers listener.Registry
 
 type App func(app *fiber.App) *fiber.App
 
@@ -110,9 +117,22 @@ func newApp(setup App, cfg config.WebConf) *fiber.App {
 	return setup(app)
 }
 
-// runOne 构建服务并等待全部监听; 任一监听错误直接退出整个进程.
+// runOne 构建服务并等待全部监听; 任一监听错误直接退出整个进程. 全部监听经 Shutdown 停止后返回.
 func runOne(setup App, cfg config.WebConf) {
 	app := newApp(setup, cfg)
+	// 停机期间的响应带 Connection: close. fasthttp 默认不带, 响应后直接关闭 keep-alive 连接,
+	// 客户端会在已关闭的连接上发出下一请求而收到 RST (非幂等请求不会自动重试). 与 Gin 引擎的停机行为一致.
+	// 包装处理器覆盖调用 Shutdown 前的宽限期, CloseOnShutdown 覆盖其后完成的在途请求.
+	// fasthttp.Server 在 fiber.New 时创建且之后不再替换, 此处设置在 Serve 之前生效.
+	server := app.Server()
+	server.CloseOnShutdown = true
+	handler := server.Handler
+	server.Handler = func(ctx *fasthttp.RequestCtx) {
+		handler(ctx)
+		if servers.Draining() {
+			ctx.SetConnectionClose()
+		}
+	}
 
 	var wg sync.WaitGroup
 	var tlsConfig *tls.Config
@@ -130,15 +150,7 @@ func runOne(setup App, cfg config.WebConf) {
 				log.Fatalln("Failed to start HTTPS Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
 			}
 		}
-		wg.Go(func() {
-			logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg("HTTPS server started")
-			if err := app.Listen(addr, fiber.ListenConfig{
-				DisableStartupMessage: true,
-				TLSConfig:             tlsConfig,
-			}); err != nil {
-				log.Fatalln("Failed to start HTTPS Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
-			}
-		})
+		wg.Go(func() { serveOne(app, cfg, addr, tlsConfig) })
 	}
 	for rawAddr := range strings.SplitSeq(cfg.ServerAddr, ",") {
 		// trim 并跳过空地址, 避免空串或前后空格导致监听失败
@@ -146,16 +158,57 @@ func runOne(setup App, cfg config.WebConf) {
 		if addr == "" {
 			continue
 		}
-		wg.Go(func() {
-			logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg("HTTP server started")
-			if err := app.Listen(addr, fiber.ListenConfig{
-				DisableStartupMessage: true,
-			}); err != nil {
-				log.Fatalln("Failed to start HTTP Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
-			}
-		})
+		wg.Go(func() { serveOne(app, cfg, addr, nil) })
 	}
 	wg.Wait()
+}
+
+// serveOne 经 graceful.Listen 获取监听 (启用时跨重启保持端口打开) 并服务, tlsConfig 非 nil 时为 HTTPS.
+// 网络沿用 Fiber 默认的 tcp4. app.Listener 忽略 ListenConfig 的 TLS 字段, 因此 HTTPS 先用 tls.NewListener 包装,
+// 与 app.Listen 一样克隆 tlsConfig 并保留共享握手记录. 监听或服务错误直接退出; Shutdown 后服务返回并记录 Warn.
+func serveOne(app *fiber.App, cfg config.WebConf, addr string, tlsConfig *tls.Config) {
+	label := "HTTP"
+	if tlsConfig != nil {
+		label = "HTTPS"
+	}
+	logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg(label + " server started")
+	ln, err := graceful.Listen(fiber.NetworkTCP4, addr)
+	if err != nil {
+		log.Fatalln("Failed to start "+label+" Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
+	}
+	if tlsConfig != nil {
+		ln = tls.NewListener(ln, tlsConfig.Clone())
+	}
+	if !servers.Track(app, ln, stopApp(app)) {
+		// Shutdown 已执行: 本包不再启动新服务.
+		_ = ln.Close()
+		logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg(label + " server stopped")
+		return
+	}
+	if err := app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}); err != nil {
+		log.Fatalln("Failed to start "+label+" Server ["+cfg.Name+"] on "+addr+":", err, "\nbye.")
+	}
+	// fasthttp 在监听关闭后返回 nil.
+	logger.Warn().Str("addr", addr).Str("service", cfg.Name).Msg(label + " server stopped")
+}
+
+// stopApp 返回关闭 app 的函数, 尚未开始 Serve 时视为已关闭 (监听已由登记表关闭, 之后 Serve 会立即返回).
+// fasthttp 再次关闭监听返回的 net.ErrClosed 由登记表忽略.
+func stopApp(app *fiber.App) listener.StopFunc {
+	return func(ctx context.Context) error {
+		if err := app.ShutdownWithContext(ctx); err != nil && !errors.Is(err, fiber.ErrNotRunning) {
+			return err
+		}
+		return nil
+	}
+}
+
+// Shutdown 并发优雅关闭本包启动的全部 HTTP/HTTPS 服务: 停止接入, 等待 100ms 让活跃客户端换用新连接, 再等在途请求完成; ctx 到期仍未完成时返回的错误包含 ctx.Err().
+// 每次调用最迟在自己的 ctx 到期后约 50ms 返回 (宽限期内关闭完成的以真实结果为准); 返回后底层关闭可能仍在后台继续
+// (如并发调用时 fasthttp 持锁排空), 未完成的在途请求不会被中断.
+// 之后 Run/RunGroups 正常返回, 进程不退出; 本包不再启动新服务 (进程级停机语义). 由应用在 Pipeline.Stop 中调用; 可重复及并发调用.
+func Shutdown(ctx context.Context) error {
+	return servers.Shutdown(ctx)
 }
 
 // initTLSConfig 加载启动证书并为同一 App 的 HTTPS 监听建立共享握手状态.

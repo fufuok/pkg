@@ -18,8 +18,11 @@ func preserveMasterPackageState(t *testing.T) {
 	t.Helper()
 	oldDebInstall, oldWatcherConfigDirty := debInstall, watcherConfigDirty
 	oldBinaryChangeAction, oldBinaryChangeSignal := binaryChangeActionValue, binaryChangeSignal
+	oldExitProcess, oldRestartStopTimeout := exitProcess, restartStopTimeout
+	oldBinaryDeferRound := binaryDeferRound
 	debInstall, watcherConfigDirty = nil, false
 	binaryChangeActionValue, binaryChangeSignal = binaryChangeRestart, sendBinaryChangeSIGTERM
+	binaryDeferRound = 0
 	t.Cleanup(func() {
 		if debInstall != nil {
 			debInstall.stop()
@@ -27,6 +30,8 @@ func preserveMasterPackageState(t *testing.T) {
 		}
 		debInstall, watcherConfigDirty = oldDebInstall, oldWatcherConfigDirty
 		binaryChangeActionValue, binaryChangeSignal = oldBinaryChangeAction, oldBinaryChangeSignal
+		exitProcess, restartStopTimeout = oldExitProcess, oldRestartStopTimeout
+		binaryDeferRound = oldBinaryDeferRound
 	})
 
 	mu.Lock()

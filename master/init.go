@@ -2,8 +2,8 @@ package master
 
 import (
 	"context"
+	"fmt"
 	"log"
-	"os"
 	"slices"
 
 	"github.com/fufuok/pkg/common"
@@ -90,13 +90,13 @@ func runtimePipeline() {
 	}
 }
 
-// 程序退出时清理
+// 程序退出时按注册逆序清理. 单个模块失败 (如 Web 排空超时) 只记录 Error 并继续: 其余模块仍须排空各自的数据.
 func stopPipeline() {
 	ps := append(getPipelines(ConfigStage), getPipelines(MainStage)...)
 	slices.Reverse(ps)
 	for _, p := range ps {
 		if err := p.Stop(); err != nil {
-			logger.Fatal().Err(err).Str("app", config.AppName).Msg("Main exited")
+			logger.Error().Err(err).Str("app", config.AppName).Str("module", fmt.Sprintf("%T", p)).Msg("Failed to stop module")
 		}
 	}
 	logger.Warn().Str("app", config.AppName).Msg("Main exited")
@@ -117,9 +117,10 @@ func mainScheduler(g *reloadGate) {
 			cancel()
 			return
 		case <-restartChan:
-			// 强制退出, 由 Daemon 重启程序
+			// 先取消远端拉取, 避免停机期间仍在写配置文件; 再有界 Stop 排空后退出, 由 Daemon 重启程序.
+			cancel()
 			logger.Warn().Msg("Restart <-restartChan")
-			os.Exit(0)
+			restartProcess()
 		case <-reloadChan:
 			// 重载配置及相关服务
 			cancel()

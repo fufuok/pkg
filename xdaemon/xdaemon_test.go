@@ -1,6 +1,7 @@
 package xdaemon
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fufuok/pkg/assert"
 )
@@ -189,4 +191,27 @@ func xdaemonHelperArgs() []string {
 // xdaemonHelperEnvironment 返回触发 helper 输出的独立环境副本.
 func xdaemonHelperEnvironment() []string {
 	return append(os.Environ(), xdaemonHelperEnv+"=1")
+}
+
+// TestDaemonFailed 验证计划内的快速重启不计入连续失败, 其余短时间退出仍计入.
+func TestDaemonFailed(t *testing.T) {
+	d := NewDaemon("")
+	crash := errors.New("exit status 1")
+	for _, tt := range []struct {
+		ran     time.Duration
+		err     error
+		started bool
+		want    bool
+	}{
+		{ran: 10 * time.Second, err: crash, want: false},
+		{ran: 9 * time.Second, want: true},
+		{ran: 9 * time.Second, started: true, want: false},
+		{ran: 9 * time.Second, err: crash, started: true, want: true},
+		{ran: time.Second, started: true, want: false},
+		{ran: 999 * time.Millisecond, started: true, want: true},
+	} {
+		if got := d.failed(tt.ran, tt.err, tt.started); got != tt.want {
+			t.Errorf("failed(%v, %v, %v) = %v, want %v", tt.ran, tt.err, tt.started, got, tt.want)
+		}
+	}
 }

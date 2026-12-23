@@ -122,6 +122,7 @@ func TestParseBinaryChangeAction(t *testing.T) {
 		{raw: " restart ", want: binaryChangeRestart, valid: true},
 		{raw: "IGNORE", want: binaryChangeIgnore, valid: true},
 		{raw: "sigterm", want: binaryChangeSigterm, valid: true},
+		{raw: " Graceful ", want: binaryChangeGraceful, valid: true},
 		{raw: "sighup", want: binaryChangeRestart, valid: false},
 		{raw: "unknown", want: binaryChangeRestart, valid: false},
 	} {

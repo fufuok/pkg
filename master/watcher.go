@@ -196,13 +196,16 @@ func watchOnce(g *reloadGate, ticker *time.Ticker, interval *time.Duration) {
 	notifyScheduler(reloadChan)
 }
 
+// mainWatcher 检查主程序二进制变化并执行已固定的动作.
+// 安装轮次进行中时不推进基线也不执行动作 (同周期配置处理照常), 轮次结束后的首个周期再处理.
+// 执行动作前先推进hash基线, 确保ignore或信号发送失败不会在每个周期重复处理同一变化.
 func mainWatcher() (needContinue bool) {
-	// 先推进hash基线, 确保ignore或信号发送失败不会在每个周期重复处理同一变化.
 	md5New := MD5Files(mainFile)
-	md5Main, _ := watcherMD5.LoadAndStore(MainWatcherKey, md5New)
-	if md5New == md5Main {
+	md5Main, _ := watcherMD5.Load(MainWatcherKey)
+	if md5New == md5Main || deferBinaryChange() {
 		return
 	}
+	watcherMD5.Store(MainWatcherKey, md5New)
 	return handleBinaryChange(binaryChangeActionValue)
 }
 

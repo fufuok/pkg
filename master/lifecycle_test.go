@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -372,14 +373,21 @@ func TestSchedulerExitsAndCancelsRemoteOnStop(t *testing.T) {
 		close(remoteStarted)
 		<-ctx.Done()
 		close(remoteExited)
+		runtime.Goexit() // 跳过 startRemotePipelines 末尾的日志, 避免与后续替换全局 logger 的用例竞争.
 	}}
-	var ticks atomic.Int64
+	// scheds 统计调度次数: appWatcher 在 watcher 周期内同步调用 HashGenerator, 再用 SafeGo 异步执行 Func.
+	// 以同步调用计数为观察点: Stop 前最后一个周期派生的 Func 协程可能晚于采样执行, 按 Func 计数会误判为 Stop 后仍在调度.
+	var scheds atomic.Int64
 	cycled := make(chan struct{})
 	var once sync.Once
-	Watcher{Key: "lifecycle-probe", Always: true, Func: func() {
-		ticks.Add(1)
-		once.Do(func() { close(cycled) })
-	}}.Start()
+	Watcher{
+		Key: "lifecycle-probe", Always: true,
+		HashGenerator: func(...string) string {
+			scheds.Add(1)
+			return ""
+		},
+		Func: func() { once.Do(func() { close(cycled) }) },
+	}.Start()
 
 	g := newReloadGate()
 	currentGate.Store(g)
@@ -395,9 +403,9 @@ func TestSchedulerExitsAndCancelsRemoteOnStop(t *testing.T) {
 	waitClosed(t, schedulerDone, "scheduler exit")
 	waitClosed(t, remoteExited, "remote context cancellation")
 	waitClosed(t, g.quit, "quit")
-	n := ticks.Load()
+	n := scheds.Load()
 	time.Sleep(50 * time.Millisecond)
-	if got := ticks.Load(); got != n {
+	if got := scheds.Load(); got != n {
 		t.Fatalf("watcher kept scheduling app watchers after Stop: %d -> %d", n, got)
 	}
 }

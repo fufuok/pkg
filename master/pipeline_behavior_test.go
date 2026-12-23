@@ -123,6 +123,19 @@ func TestPipelineExecutionOrder(t *testing.T) {
 	assert.Equal(t, want, events)
 }
 
+// TestStopPipelineContinuesAfterError 验证单个模块 Stop 失败 (如 Web 排空超时) 不会跳过其余模块的收尾.
+func TestStopPipelineContinuesAfterError(t *testing.T) {
+	preserveMasterPackageState(t)
+	var events []string
+	configPipelines = []Pipeline{&recordingPipeline{name: "conf", events: &events}}
+	mainPipelines = []Pipeline{
+		&recordingPipeline{name: "queue", events: &events},
+		&recordingPipeline{name: "web", events: &events, stopErr: errors.New("drain timeout")},
+	}
+	stopPipeline()
+	assert.Equal(t, []string{"stop:web", "stop:queue", "stop:conf"}, events)
+}
+
 // TestPipelineRuntimeErrorsAreReported 验证两类 Runtime 错误携带固定消息上报, 且不会中断后续 Pipeline.
 func TestPipelineRuntimeErrorsAreReported(t *testing.T) {
 	preserveMasterPackageState(t)

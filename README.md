@@ -37,6 +37,29 @@
     └── ffapp.log
 ```
 
+### 重启与端口保持
+
+主程序二进制变化 (如 deb 按配置升级后) 的处理由 `env/<bin>.env` 中的 `PKG_BINARY_CHANGE_ACTION` 决定:
+
+- `restart` (默认): 先在 25 秒内执行各模块 `Stop` 排空, 再退出由守护进程重拉. 新旧进程之间有端口空窗.
+- `graceful`: 重启过程同 `restart`, 但监听 socket 由 `-d` 守护进程保管, 端口始终打开: 停顿 (排空加启动) 期间新连接排队, UDP 报文留在接收缓冲, 由新进程继续处理. 配置要求的重启, SIGHUP 和 worker 崩溃后的重拉同样生效. 仅支持 Linux; 无 `-d`, Debug 或旧守护进程时等同 `restart`.
+- `ignore` / `sigterm`: 只告警 / 向自身发 SIGTERM.
+
+使用 `graceful` 的应用需要:
+
+- 在 Web 模块 `Stop` 中调用 `engine.Shutdown(ctx)`, 等在途请求完成;
+- 自行监听的端口改用 `graceful.Listen` / `graceful.ListenPacketGroup` (Gin/Fiber 引擎与 pprof 已内置). 没有改的端口只是仍有空窗, 不影响其他端口;
+- 控制 `Stop` 耗时: 它决定请求的排队时间, 以及 UDP 接收缓冲需要容纳的流量;
+- UDP 端口按 "包速 × 停顿时长" 核对 `net.core.rmem_max`, 默认值通常只够几十毫秒;
+- 每个节点 `systemctl restart` 一次换上新版守护进程 (按配置升级不会替换守护进程), 确认 worker 日志出现 `Listener holding enabled`;
+- 手动重启时只向 worker 发送 SIGHUP, 不要用 `killall -HUP`: 守护进程收到后会直接退出.
+
+模块 `Stop` 返回错误时只记录 `Failed to stop module`, 其余模块继续停止.
+
+已建立的连接不迁移. `systemctl restart` 会替换守护进程, 仍有空窗. 停用时把动作显式改写为 `restart`, 不要删行: 守护进程环境中可能仍有旧值.
+
+实现原理, 异常处理, 容量估算和验证结果见 [graceful/README.md](graceful/README.md), 接入示例见 [examples/pkgapp](examples/pkgapp/README.md#重启与优雅停机).
+
 ## Web 空闲连接
 
 Gin/Fiber 的 `engine.Run` 和 `RunGroups` 为 HTTP/HTTPS 设置 `IdleTimeout: 120 * time.Second`. 相比原来的无限空闲等待, 已完成请求的 keep-alive 连接连续空闲 120 秒后会被回收; 客户端下次访问需要重新建连, HTTPS 可能重新握手. Gin 默认 HTTPS 的 HTTP/2 同样继承此空闲期限.

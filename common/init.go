@@ -61,8 +61,7 @@ func (m *M) Runtime() error {
 
 // Stop 程序退出时运行: 关闭日志队列后先等待 sender 排空并把末批提交给协程池, 再释放协程池.
 // 默认池 (MultiPool) 的 Release 会等待在途任务, 末批 HTTP 发送因此在 Stop 返回前完成.
-// sender 等待以 stopDrainTimeout 为上限, 超时只记录告警并继续停机, 不返回错误
-// (返回错误会被 master 视为致命并直接退出进程).
+// sender 等待以 stopDrainTimeout 为上限, 超时只记录告警并继续停机, 不返回错误.
 // 边界: 只有 EOF 末批限时 logTailPostTimeout; 此前已提交的满批/定时批次和 PostLog 按客户端超时与重试
 // 由 Release 等待 (与 v1.4.2 相同), 日志接口挂起不响应时本函数可能超过部署的停止期限.
 // 本模块在 stopPipeline 中倒数第二个停止, 业务 Pipeline 此时已完成清理.

@@ -6,6 +6,7 @@ import (
 	"log"
 	"runtime"
 
+	"github.com/fufuok/pkg/graceful"
 	"github.com/fufuok/pkg/utils"
 	"github.com/fufuok/pkg/xdaemon"
 
@@ -83,7 +84,10 @@ func Start() {
 	registerPipeline()
 	startConfigPipeline()
 	loadBinaryChangeAction()
+	// 必须在业务创建监听之前: 取回或释放上一个 worker 留在守护进程中的监听.
+	graceful.Setup(binaryChangeActionValue == binaryChangeGraceful)
 	startPipeline()
+	go graceful.Settle()
 }
 
 // Stop 取消安装器的本地等待后退出业务, 不等待或强杀已运行的包管理命令.
@@ -91,7 +95,9 @@ func Start() {
 // 避免 Runtime 使用已关闭的资源; 在 Pipeline.Runtime 内同步调用 Stop 时不等待自身所在周期, 该周期其余 Runtime 跳过.
 // 启动后多次或并发调用时, 业务清理只执行一次, 其余调用等待清理完成后返回. 之后 scheduler 退出并取消远端拉取任务.
 // 未经 Start 启动 scheduler 时保持原行为: 每次调用都逆序执行 Pipeline.Stop.
+// 端口保持启用时, 停止业务之前先声明计划内退出, 使启动后不久的重启也保留监听.
 func Stop() {
+	graceful.Handover()
 	debInstall.stop()
 	g := currentGate.Load()
 	if g == nil {
