@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -643,6 +644,40 @@ func TestTruncStr(t *testing.T) {
 	}
 
 	assert.NotEqual(t, TruncStr(ss, 10, ""), ss[:10])
+}
+
+// TestTruncStrMatchesRunes 以逐字符切片为参照, 覆盖多字节字符, 非法 UTF-8 和各个截断位置.
+func TestTruncStrMatchesRunes(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{
+		"abc", "中文abc", "é值😄", "a\xffb\xc3", "\xe4\xb8", "\x80\x80\x80", "值\xe4\xb8x", strings.Repeat("告警", 50),
+	} {
+		// starts 为每个字符的起始字节位置, 非法字节各算一个字符.
+		starts := make([]int, 0, len(s))
+		for i := range s {
+			starts = append(starts, i)
+		}
+		for maxLen := 1; maxLen <= len(s)+1; maxLen++ {
+			want := s
+			if maxLen < len(starts) {
+				want = s[:starts[maxLen]] + ".."
+			}
+			assert.Equal(t, want, TruncStr(s, maxLen, ".."))
+		}
+	}
+}
+
+// BenchmarkTruncStr 长文本与短文本截取同样长度时耗时应接近.
+func BenchmarkTruncStr(b *testing.B) {
+	for _, n := range []int{20, 300, 6000} {
+		s := strings.Repeat("告", n)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = TruncStr(s, 100, "...")
+			}
+		})
+	}
 }
 
 func TestTruncStrTail(t *testing.T) {

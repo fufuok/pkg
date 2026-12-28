@@ -362,21 +362,23 @@ func IsLetterOrNumeric(s string) bool {
 
 // TruncStr 按 Unicode 字符从头截断字符串.
 // maxLen 小于等于 0 或输入为空时返回空字符串; 未超过长度时忽略 suffix.
+// 最多读取前 maxLen+1 个字符, 耗时与 s 的总长度无关, 可直接用于截取长正文写日志.
 func TruncStr(s string, maxLen int, suffix string) string {
 	if maxLen <= 0 || s == "" {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= maxLen {
+	// 字符数不会超过字节数, 字节数未超限时不用逐个计数.
+	if len(s) <= maxLen {
 		return s
 	}
-	var i, n int
-	for i = range s {
+	var n int
+	for i := range s {
 		if n == maxLen {
-			break
+			return s[:i] + suffix
 		}
 		n++
 	}
-	return s[:i] + suffix
+	return s
 }
 
 // TruncStrTail 按 Unicode 字符从尾部保留字符串, 供命令输出保留最终结果.
