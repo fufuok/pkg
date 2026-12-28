@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/imroc/req/v3"
 	"github.com/rs/zerolog"
@@ -262,6 +263,35 @@ func TestRetryHookLogsTruncatedBodyWhenReqDebug(t *testing.T) {
 	}
 	if strings.Contains(got, reqTail) || strings.Contains(got, respTail) {
 		t.Fatalf("req debug retry hook did not truncate bodies: %s", got)
+	}
+}
+
+// TestReqDebugBodyKeepsWholeRunes 验证截断不切开多字节字符, 长度仍不超过字节上限; 非 UTF-8 正文按上限截断.
+func TestReqDebugBodyKeepsWholeRunes(t *testing.T) {
+	for _, char := range []string{"é", "值", "😄"} {
+		// 逐个错开起始位置, 覆盖上限落在字符内的每个字节上.
+		for pad := range len(char) {
+			body := strings.Repeat("a", pad) + strings.Repeat(char, reqDebugBodyMaxLen)
+			got := reqDebugBody([]byte(body), true)
+			if !utf8.ValidString(got) || !strings.HasPrefix(body, got) {
+				t.Fatalf("char %q pad %d: truncated inside a character: %q", char, pad, got[len(got)-4:])
+			}
+			if len(got) > reqDebugBodyMaxLen || len(got) <= reqDebugBodyMaxLen-len(char) {
+				t.Fatalf("char %q pad %d: len = %d, limit %d", char, pad, len(got), reqDebugBodyMaxLen)
+			}
+		}
+	}
+
+	exact := strings.Repeat("a", reqDebugBodyMaxLen-3) + "值"
+	if got := reqDebugBody([]byte(exact), true); got != exact {
+		t.Fatal("body at the limit must be kept as is")
+	}
+	if got := reqDebugBody([]byte(exact+"b"), true); got != exact {
+		t.Fatal("a character ending exactly at the limit must be kept")
+	}
+	binary := bytes.Repeat([]byte{0x80}, reqDebugBodyMaxLen+10)
+	if got := reqDebugBody(binary, true); len(got) != reqDebugBodyMaxLen {
+		t.Fatalf("binary body len = %d, want %d", len(got), reqDebugBodyMaxLen)
 	}
 }
 

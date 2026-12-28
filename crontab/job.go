@@ -32,6 +32,14 @@ type Runner interface {
 	Run(ctx context.Context) error
 }
 
+// LogLeveler 是 Runner 的可选接口, 用于指定每次执行的 "starting job" 和 "job completed" 两条日志的级别.
+// 未实现时为 Info. 返回 Debug 可让高频任务平时不输出, 排查时调低日志级别即可看到; 返回 zerolog.Disabled 则始终不输出.
+// 每次执行前读取一次, 两条日志使用同一级别; 实现可按应用配置动态返回, 须并发安全.
+// 不影响任务登记, 停止, 重叠跳过以及执行失败的日志和报警.
+type LogLeveler interface {
+	LogLevel() zerolog.Level
+}
+
 // Job 保存一次注册的调度状态, 停止后不重新启动; 重建同名任务会创建新对象.
 type Job struct {
 	name string
@@ -135,9 +143,10 @@ func (j *Job) start(ctx context.Context, r Runner, once bool, opts ...cron.Entry
 			defer j.Stop()
 		}
 
+		level := runLogLevel(r)
 		start := time.Now()
 		rid := xid.NewString()
-		logger.Info().Str("job", j.name).Str("rid", rid).Msg("starting job")
+		logger.WithLevel(level).Str("job", j.name).Str("rid", rid).Msg("starting job")
 
 		err := r.Run(j.ctx)
 		if err != nil {
@@ -145,7 +154,7 @@ func (j *Job) start(ctx context.Context, r Runner, once bool, opts ...cron.Entry
 			j.addLogFields(logEvent).Msg("Job execution failed")
 		}
 
-		logger.Info().Str("job", j.name).Str("rid", rid).Dur("took", time.Since(start)).Msg("job completed")
+		logger.WithLevel(level).Str("job", j.name).Str("rid", rid).Dur("took", time.Since(start)).Msg("job completed")
 	}
 
 	id, err := crontab.AddFunc(j.spec, cmd, opts...)
@@ -166,6 +175,14 @@ func (j *Job) start(ctx context.Context, r Runner, once bool, opts ...cron.Entry
 	// 先记录登记日志再放行回调, 保证开始和停止日志不会早于 Job added.
 	close(published)
 	return j, nil
+}
+
+// runLogLevel 返回本次执行的日志级别, Runner 未实现 LogLeveler 时为 Info.
+func runLogLevel(r Runner) zerolog.Level {
+	if v, ok := r.(LogLeveler); ok {
+		return v.LogLevel()
+	}
+	return zerolog.InfoLevel
 }
 
 // addLogFields 附加注册时复制的错误日志字段; 仅浅拷贝 map, 调用方仍须自行保护可变的字段值.
