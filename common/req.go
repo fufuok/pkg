@@ -3,6 +3,7 @@ package common
 import (
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/imroc/req/v3"
 	"github.com/rs/zerolog"
@@ -13,7 +14,7 @@ import (
 )
 
 const (
-	// reqDebugBodyMaxLen ReqDebug 重试日志中请求/响应正文的最大打印字节数.
+	// reqDebugBodyMaxLen ReqDebug 重试日志中请求/响应正文的最大打印字节数, 截断时不切开多字节字符.
 	reqDebugBodyMaxLen = 2048
 
 	// defaultRetryInterval 保持与 req/v3 默认重试间隔一致 (100ms).
@@ -141,12 +142,21 @@ func retryRequestHook(resp *req.Response, err error) {
 }
 
 // reqDebugBody 仅在 ReqDebug 时返回截断后的正文, 空体或关闭调试时返回空串.
+// 上限落在多字节字符中间时退到该字符之前, 避免中文等内容末尾出现乱码; 非 UTF-8 正文仍按上限截断.
+// 只检查上限附近的几个字节, 不为截断而转换或扫描整个正文.
 func reqDebugBody(body []byte, debug bool) string {
 	if !debug || len(body) == 0 {
 		return ""
 	}
 	if len(body) > reqDebugBodyMaxLen {
-		body = body[:reqDebugBodyMaxLen]
+		end := reqDebugBodyMaxLen
+		for i := range utf8.UTFMax {
+			if utf8.RuneStart(body[reqDebugBodyMaxLen-i]) {
+				end = reqDebugBodyMaxLen - i
+				break
+			}
+		}
+		body = body[:end]
 	}
 	return string(body)
 }
