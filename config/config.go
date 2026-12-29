@@ -1,12 +1,14 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"net"
 	"os"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/fufuok/pkg/conv"
 	"github.com/fufuok/pkg/xcrypto"
@@ -160,13 +162,91 @@ type WebConf struct {
 	SignKey string `json:"-"`
 
 	// CertFileEnv/KeyFileEnv 为分组级独立 TLS 证书的环境变量名(可选).
-	// 分组同时指定二者时, 使用对应环境变量指向的证书覆盖继承自主配置的证书;
-	// 为空时该分组继承主配置(WEB_CERT_FILE/WEB_KEY_FILE)的证书.
+	// 二者都为空时该分组继承主配置(WEB_CERT_FILE/WEB_KEY_FILE)的证书;
+	// 指定任意一个即使用独立证书, 不完整或不可用时不换用主证书. 单服务 Run 不使用这两项.
 	CertFileEnv string `json:"cert_file_env"`
 	KeyFileEnv  string `json:"key_file_env"`
 
 	CertFile string `json:"-"`
 	KeyFile  string `json:"-"`
+
+	// 以下由归一化维护, 供引擎启动前按最终使用的证书判断是否提供 HTTPS, 见 ResolveWebHTTPS.
+	// closedHTTPSAddr 是解析配置时因证书不可用而关闭的 HTTPS 地址.
+	closedHTTPSAddr string
+	// envCert/envKey 是环境变量给出的证书和私钥, 不可用时也保留. CertFile/KeyFile 与其路径不同, 说明由代码给出.
+	envCert envFile
+	envKey  envFile
+}
+
+// envFile 是环境变量 name 给出的文件路径.
+type envFile struct{ name, path string }
+
+// read 读取环境变量 name. 仍是同一变量但已被清除时沿用上次的路径, 应用可以在加载配置后清除环境变量.
+func (f envFile) read(name string) envFile {
+	path := os.Getenv(name)
+	if path == "" && name == f.name {
+		path = f.path
+	}
+	return envFile{name, path}
+}
+
+// certFiles 返回实际使用的证书和私钥路径: 代码给出的优先, 缺少的一半取自环境变量.
+func (c *WebConf) certFiles() (certFile, keyFile string) {
+	return cmp.Or(c.CertFile, c.envCert.path), cmp.Or(c.KeyFile, c.envKey.path)
+}
+
+// codeCertFiles 返回由代码给出的证书和私钥路径, 来自环境变量的为空.
+func (c *WebConf) codeCertFiles() (certFile, keyFile string) {
+	if c.CertFile != c.envCert.path {
+		certFile = c.CertFile
+	}
+	if c.KeyFile != c.envKey.path {
+		keyFile = c.KeyFile
+	}
+	return certFile, keyFile
+}
+
+// certProblem 返回实际使用的证书或私钥不可用的原因, 都可用时返回空.
+// 只判断路径能否访问且不是目录; 无读取权限, 内容损坏和私钥不匹配由引擎启动 HTTPS 时加载失败退出.
+func (c *WebConf) certProblem() string {
+	certFile, keyFile := c.certFiles()
+	var problems []string
+	for _, v := range [...]struct {
+		file, field string
+		env         envFile
+	}{{certFile, "cert_file_env", c.envCert}, {keyFile, "key_file_env", c.envKey}} {
+		problem := ""
+		if v.file == "" {
+			problem = cmp.Or(v.env.name, v.field) + " is not set"
+		} else if info, err := os.Stat(v.file); err != nil { //nolint:gosec // 路径来自本机环境变量或应用代码, 只检查是否存在.
+			problem = err.Error() // 自带路径和原因, 可区分文件不存在与目录无权限
+		} else if info.IsDir() {
+			problem = v.file + " is a directory"
+		}
+		if problem != "" && v.file != "" && v.file == v.env.path {
+			problem = v.env.name + ": " + problem
+		}
+		if problem != "" {
+			problems = append(problems, problem)
+		}
+	}
+	return strings.Join(problems, "; ")
+}
+
+// closeHTTPSWithoutCert 在证书不可用时清空 HTTPS 地址, 原地址留给 ResolveWebHTTPS.
+func (c *WebConf) closeHTTPSWithoutCert() {
+	if c.certProblem() == "" {
+		return
+	}
+	if hasListenAddr(c.ServerHttpsAddr) {
+		c.closedHTTPSAddr = c.ServerHttpsAddr
+	}
+	c.ServerHttpsAddr = ""
+}
+
+// hasListenAddr 报告逗号分隔的监听地址中是否有非空项, 与引擎跳过空白地址的规则一致.
+func hasListenAddr(addrs string) bool {
+	return strings.ContainsFunc(addrs, func(r rune) bool { return r != ',' && !unicode.IsSpace(r) })
 }
 
 // NormalizeWebConf 将传入的 WebConf 补齐为可启动配置.
@@ -187,6 +267,7 @@ func NormalizeWebConf(base, override WebConf) WebConf {
 	if override.ServerHttpsAddr != "" {
 		cfg.ServerHttpsAddr = override.ServerHttpsAddr
 	}
+	cfg.closedHTTPSAddr = cmp.Or(override.closedHTTPSAddr, cfg.closedHTTPSAddr)
 	if override.Groups != nil {
 		cfg.Groups = override.Groups
 	}
@@ -245,10 +326,10 @@ func NormalizeWebConf(base, override WebConf) WebConf {
 		cfg.KeyFileEnv = override.KeyFileEnv
 	}
 	if override.CertFile != "" {
-		cfg.CertFile = override.CertFile
+		cfg.CertFile, cfg.envCert = override.CertFile, override.envCert
 	}
 	if override.KeyFile != "" {
-		cfg.KeyFile = override.KeyFile
+		cfg.KeyFile, cfg.envKey = override.KeyFile, override.envKey
 	}
 	// 统一显式覆盖和分组继承的请求体上限, 避免无效值被 Fiber 回退为不同的 4MiB.
 	if cfg.BodyLimit <= 0 {
@@ -260,15 +341,67 @@ func NormalizeWebConf(base, override WebConf) WebConf {
 // NormalizeWebGroupConf 将 web_conf.groups.<name> 归一为一组独立 Web 服务配置.
 // 与 NormalizeWebConf 不同, 分组配置不会从 base 继承 server_addr/server_https_addr,
 // 避免多个业务组在未显式配置端口时重复监听主服务端口; 其他通用项仍继承 base.
+// 证书优先使用代码给出的 CertFile/KeyFile, 其次是分组变量名指定的独立证书; 没有变量名时才继承 base 的证书.
 func NormalizeWebGroupConf(base WebConf, name string, group WebConf) WebConf {
 	cfg := NormalizeWebConf(base, group)
 	cfg.Groups = nil
 	cfg.ServerAddr = group.ServerAddr
 	cfg.ServerHttpsAddr = group.ServerHttpsAddr
+	// 被关闭的地址只随 group 传入; group 可能复制自其他服务, 此时改用该组自己的.
+	// group 不带被关闭的地址时不取同名分组的, 否则同一份新写的配置会因主证书是否可用得到不同的 HTTPS 地址.
+	cfg.closedHTTPSAddr = group.closedHTTPSAddr
+	if own := base.Groups[name].closedHTTPSAddr; own != "" && group.closedHTTPSAddr != "" {
+		cfg.closedHTTPSAddr = own
+	}
+	cfg.CertFileEnv = group.CertFileEnv
+	cfg.KeyFileEnv = group.KeyFileEnv
 	if cfg.Name == "" {
 		cfg.Name = name
 	}
+	cfg.useGroupCert(base, group)
 	return cfg
+}
+
+// useGroupCert 确定分组使用的证书. 引擎启动时会再次归一化已解析的分组, 除代码给出的文件外都重新取值, 不沿用上次的结果.
+// 独立证书不完整或不可用时只保留代码给出的文件, 不回退主证书, 避免证书与该组域名错配.
+func (c *WebConf) useGroupCert(base, group WebConf) {
+	c.CertFile, c.KeyFile = group.codeCertFiles()
+	if c.CertFileEnv == "" && c.KeyFileEnv == "" {
+		c.envCert, c.envKey = base.envCert, base.envKey
+		c.CertFile, c.KeyFile = cmp.Or(c.CertFile, base.CertFile), cmp.Or(c.KeyFile, base.KeyFile)
+		return
+	}
+	c.envCert, c.envKey = group.envCert.read(c.CertFileEnv), group.envKey.read(c.KeyFileEnv)
+	if c.certProblem() == "" {
+		c.CertFile, c.KeyFile = c.certFiles()
+	}
+}
+
+// ResolveWebHTTPS 按 cfg 最终使用的证书决定是否提供 HTTPS, 由引擎在启动服务前调用. 解析配置后证书可能已被代码更换或刚刚生成, 因此重新检查.
+// 证书可用时恢复解析配置时关闭的地址; 不可用时清空 HTTPS 地址, 返回被关闭的地址 closed 和原因 problem, 由调用方告警.
+// required 表示 HTTPS 地址由代码指定, 证书不可用时返回错误; 关闭 HTTPS 后没有任何监听地址时也返回错误. 返回错误时 closed 为空.
+// 没有配置 HTTPS 地址的服务不受影响.
+func ResolveWebHTTPS(cfg WebConf, required bool) (resolved WebConf, closed, problem string, err error) {
+	if cfg.ServerHttpsAddr == "" {
+		cfg.ServerHttpsAddr = cfg.closedHTTPSAddr
+	}
+	if !hasListenAddr(cfg.ServerHttpsAddr) {
+		return cfg, "", "", nil
+	}
+	problem = cfg.certProblem()
+	if problem == "" {
+		cfg.CertFile, cfg.KeyFile = cfg.certFiles()
+		return cfg, "", "", nil
+	}
+	if required {
+		return cfg, "", problem, fmt.Errorf("HTTPS certificate unavailable for %s: %s", cfg.ServerHttpsAddr, problem)
+	}
+	if !hasListenAddr(cfg.ServerAddr) {
+		return cfg, "", problem, fmt.Errorf("no listening address, HTTPS %s disabled: %s", cfg.ServerHttpsAddr, problem)
+	}
+	// 只关闭 HTTPS: 地址交给调用方写入告警, 便于按端口查到缺失的原因
+	closed, cfg.ServerHttpsAddr = cfg.ServerHttpsAddr, ""
+	return cfg, closed, problem, nil
 }
 
 type FilesConf struct {
@@ -506,17 +639,15 @@ func parseWebConfig(cfg *MainConf) {
 		cfg.WebConf.SignTTL = int64(WebSignTTLDefault)
 	}
 
-	// 证书文件存在时开启 HTTPS
-	cfg.WebConf.CertFile = os.Getenv(WebCertFileEnvName)
-	cfg.WebConf.KeyFile = os.Getenv(WebKeyFileEnvName)
-	if xfile.IsFile(cfg.WebConf.CertFile) && xfile.IsFile(cfg.WebConf.KeyFile) {
-		// 优先使用配置中的绑定参数(HTTPS), 英文逗号分隔多个端口
-		if cfg.WebConf.ServerHttpsAddr == "" {
-			cfg.WebConf.ServerHttpsAddr = WebServerHttpsAddr
-		}
-	} else {
-		cfg.WebConf.ServerHttpsAddr = ""
+	// 证书文件存在时开启 HTTPS, 不可用时只清空地址并保留路径, 引擎启动时据此重新检查
+	cfg.WebConf.envCert = envFile{}.read(WebCertFileEnvName)
+	cfg.WebConf.envKey = envFile{}.read(WebKeyFileEnvName)
+	cfg.WebConf.CertFile, cfg.WebConf.KeyFile = cfg.WebConf.envCert.path, cfg.WebConf.envKey.path
+	// 优先使用配置中的绑定参数(HTTPS), 英文逗号分隔多个端口; 只配置了证书时使用默认端口
+	if cfg.WebConf.ServerHttpsAddr == "" && (cfg.WebConf.CertFile != "" || cfg.WebConf.KeyFile != "") {
+		cfg.WebConf.ServerHttpsAddr = WebServerHttpsAddr
 	}
+	cfg.WebConf.closeHTTPSWithoutCert()
 
 	// 多组 Web 服务复用 web_conf 通用项, 但监听地址必须在各 group 中显式配置,
 	// 避免未配置端口的业务组继承主端口后导致重复监听或路由串线.
@@ -524,35 +655,12 @@ func parseWebConfig(cfg *MainConf) {
 		groups := make(map[string]WebConf, len(cfg.WebConf.Groups))
 		for name, group := range cfg.WebConf.Groups {
 			groupCfg := NormalizeWebGroupConf(cfg.WebConf, name, group)
-			// 解析分组证书: 指定独立证书环境变量时用该组独立证书, 否则继承主配置证书
-			resolveGroupCertFile(&groupCfg, group.CertFileEnv, group.KeyFileEnv)
 			// 该组无可用证书时关闭其 HTTPS (按分组而非主配置判定, 以支持分组独立证书)
-			if groupCfg.CertFile == "" || groupCfg.KeyFile == "" {
-				groupCfg.ServerHttpsAddr = ""
-			}
+			groupCfg.closeHTTPSWithoutCert()
 			groups[name] = groupCfg
 		}
 		cfg.WebConf.Groups = groups
 	}
-}
-
-// resolveGroupCertFile 解析分组独立 TLS 证书.
-// 分组同时指定 certFileEnv/keyFileEnv 时, 用对应环境变量指向的证书覆盖继承自主配置的证书;
-// 指定了但文件无效时清空该组证书(不回退主证书, 避免证书与该组域名错配), 由调用方据此关闭该组 HTTPS.
-// 未指定时不改动 groupCfg, 即继承主配置证书.
-func resolveGroupCertFile(groupCfg *WebConf, certFileEnv, keyFileEnv string) {
-	if certFileEnv == "" || keyFileEnv == "" {
-		return
-	}
-	certFile := os.Getenv(certFileEnv)
-	keyFile := os.Getenv(keyFileEnv)
-	if xfile.IsFile(certFile) && xfile.IsFile(keyFile) {
-		groupCfg.CertFile = certFile
-		groupCfg.KeyFile = keyFile
-		return
-	}
-	groupCfg.CertFile = ""
-	groupCfg.KeyFile = ""
 }
 
 func parseWhitelistConfig(cfg *MainConf) (map[*net.IPNet]int64, error) {
