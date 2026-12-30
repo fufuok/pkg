@@ -66,6 +66,21 @@ Gin/Fiber 的 `engine.Run` 和 `RunGroups` 为 HTTP/HTTPS 设置 `IdleTimeout: 1
 
 该期限不限制正在处理的请求、上传、下载或 SSE, 也不管理 WebSocket/hijack 接管后的连接. 它不替代读头、TLS 握手或业务处理超时. 前置代理到本服务的连接池空闲期限建议短于 120 秒并留余量, 减少复用临界关闭连接的竞态. 120 秒是 pkg 在资源回收与连接复用之间的默认取舍, 并非 HTTP 标准规定值.
 
+## HTTPS 证书不可用时的行为
+
+Gin 与 Fiber 相同, `Run` 和 `RunGroups` 的每个服务在启动时按最终使用的证书各自判断:
+
+| 情况 | 结果 |
+|---|---|
+| 配置了 HTTPS 地址, 但证书或私钥没有配置完整, 文件不存在, 是目录, 或所在目录无权限进入 | 只关闭该服务的 HTTPS, 其他监听正常; 记录 Warn `HTTPS disabled, certificate unavailable`, 带服务名, 被关闭的地址和原因 |
+| 同上, 且该服务没有 HTTP 地址, 或 HTTPS 地址由代码传入 | 启动失败, 进程退出 |
+| 文件存在但无法读取, 内容损坏, 或私钥不匹配 | 启动失败, 进程退出 |
+| 没有配置 HTTPS 地址 | 纯 HTTP 服务, 不告警 |
+
+HTTPS 地址是 `server_https_addr`, 或代码传入 `Run`/`RunGroups` 的 `ServerHttpsAddr`. 主服务设置了 `WEB_CERT_FILE` 或 `WEB_KEY_FILE` 时有默认地址; 分组没有默认地址. 代码只传入证书而没有 HTTPS 地址时, 不启用 HTTPS. 复制已解析的配置 (如 `config.Config().WebConf`) 再传入时, 其中的地址和证书一并带入, 包括因证书不可用而关闭的 HTTPS 地址; 只需调整个别项时, 请只传入这些字段.
+
+证书和私钥各自按以下顺序取第一个: 代码传入的 `CertFile`/`KeyFile`; 分组的 `cert_file_env`/`key_file_env` (代码传入的 `CertFileEnv`/`KeyFileEnv` 优先); 主证书 `WEB_CERT_FILE`/`WEB_KEY_FILE`. 分组指定了任意一个变量名, 就不再使用主证书, 即使独立证书不完整或不可用. `Run` 不使用变量名.
+
 ## 示例
 
 见: [应用规范范本](examples/pkgapp/README.md) 和 [多服务示例](examples/multiserver/main.go).

@@ -41,8 +41,10 @@ type ServerGroup struct {
 // Run 启用 Web 服务. 可选传入 webConf, 传入时优先使用, 便于同一应用按不同配置启动并监听不同端口.
 func Run(setup App, webConf ...config.WebConf) {
 	cfg := config.Config().WebConf
+	codeHTTPSAddr := ""
 	if len(webConf) > 0 {
 		cfg = config.NormalizeWebConf(cfg, webConf[0])
+		codeHTTPSAddr = webConf[0].ServerHttpsAddr
 	}
 
 	if cfg.Name == "" {
@@ -50,6 +52,10 @@ func Run(setup App, webConf ...config.WebConf) {
 	}
 	if err := initMiddlewareCache(cfg); err != nil {
 		log.Fatalln("Failed to initialize whitelist/blacklist config:", err, "\nbye.")
+	}
+	cfg, err := listener.PrepareHTTPS(cfg, codeHTTPSAddr)
+	if err != nil {
+		log.Fatalln("Failed to start HTTP/HTTPS Server ["+cfg.Name+"]:", err, "\nbye.")
 	}
 	runOne(setup, cfg)
 }
@@ -79,6 +85,10 @@ func RunGroups(groups ...ServerGroup) {
 			cfg.Name = config.AppName
 		}
 		wg.Go(func() {
+			cfg, err := listener.PrepareHTTPS(cfg, group.WebConf.ServerHttpsAddr)
+			if err != nil {
+				log.Fatalln("Failed to start HTTP/HTTPS Server ["+cfg.Name+"]:", err, "\nbye.")
+			}
 			runOne(group.Setup, cfg)
 		})
 	}

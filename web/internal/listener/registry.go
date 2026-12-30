@@ -1,4 +1,4 @@
-// Package listener 为 Gin/Fiber 引擎提供共用的停机登记表, 保证两个引擎行为一致.
+// Package listener 为 Gin/Fiber 引擎提供共用的停机登记表和 HTTPS 启动检查, 保证两个引擎行为一致.
 package listener
 
 import (
